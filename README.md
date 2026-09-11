@@ -5,11 +5,10 @@
 - Research Assistant at **AISIA Lab** and **GenAI4E Lab**.
 
 ## Research Interests
-- Text-based Person Search  
+- Agentic AIs
 - Reasoning LLMs 
 - Representation Learning
-- LLMs Fine-tuning  
-- Vision-Language Models  
+- Multi-modal Learning  
 
 ## GitHub Overview
 

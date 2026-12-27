@@ -17,7 +17,7 @@ that use tools, search, and look at the world, and the representations underneat
   <img alt="A Q-learning agent learning to walk through my contribution graph" src="https://raw.githubusercontent.com/HoangVo-Prog/HoangVo-Prog/output/rl-walk-light.svg">
 </picture>
 
-<sub>Every day, a small agent relearns to walk through my past year of commits, one week per step, with reward = activity. <a href="scripts/rl_walk.py">How it works</a>.</sub>
+<sub><a href="scripts/rl_walk.py">How the agent works →</a></sub>
 
 <sub>
 <a href="https://scholar.google.com/citations?user=QwyzuxQAAAAJ&hl=en">Google Scholar</a> ·

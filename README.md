@@ -1,25 +1,26 @@
-# Hoang Vo — Research Assistant in AI
+### Hoang Vo
 
-## About
-- Data Science student at **VNUHCM - University of Science**
-- Research Assistant at **AISIA Lab** and **GenAI4E Lab**.
+AI researcher · Data Science @ VNUHCM – University of Science · GenAI4E Lab
 
-## Research Interests
-- Agentic AIs
-- Reasoning LLMs 
-- Representation Learning
-- Multi-modal Learning  
+I'm interested in how models **reason, act, and learn from feedback**: training agents
+that use tools, search, and look at the world, and the representations underneath them.
 
-## GitHub Overview
+**Research interests**
 
-![GitHub Streak](https://streak-stats.demolab.com?user=HoangVo-Prog&theme=default)
+- Reinforcement learning for LLMs & agents
+- Reasoning in language models
+- Multimodal / vision-language learning
+- Representation learning
 
-## Activity Graph
-![Activity Graph](https://github-readme-activity-graph.vercel.app/graph?username=HoangVo-Prog&theme=github)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/HoangVo-Prog/HoangVo-Prog/output/rl-walk-dark.svg">
+  <img alt="A Q-learning agent learning to walk through my contribution graph" src="https://raw.githubusercontent.com/HoangVo-Prog/HoangVo-Prog/output/rl-walk-light.svg">
+</picture>
 
-## Contact
-📧 [Email](vohoang2204@gmail.com)  
+<sub>Every day, a small agent relearns to walk through my past year of commits, one week per step, with reward = activity. <a href="scripts/rl_walk.py">How it works</a>.</sub>
 
-🔗 [LinkedIn](https://www.linkedin.com/in/v%C3%B5-ho%C3%A0ng/)
-
-📄 [Google scholar](https://scholar.google.com/citations?user=QwyzuxQAAAAJ&hl=en)
+<sub>
+<a href="https://scholar.google.com/citations?user=QwyzuxQAAAAJ&hl=en">Google Scholar</a> ·
+<a href="https://www.linkedin.com/in/v%C3%B5-ho%C3%A0ng/">LinkedIn</a> ·
+<a href="mailto:vohoang2204@gmail.com">Email</a>
+</sub>

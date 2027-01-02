@@ -1,4 +1,4 @@
-"""A tiny RL agent that learns to walk through a GitHub contribution graph.
+"""Three tiny RL agents that learn to walk through a GitHub contribution graph.
 
 Environment
     The last year of contributions as a 7 x ~53 grid (rows = weekdays,
@@ -7,13 +7,20 @@ Environment
     Reward = contribution level (0-4) of the cell it steps on.
     An episode ends at the last week, so a path is a walk through the year.
 
-Agent
-    Tabular Q-learning with epsilon-greedy exploration. The exact optimum is
-    computed with dynamic programming so the learning curve has a reference.
+Agents (same epsilon-greedy schedule, same number of real episodes)
+    Q-learning   model-free, one update per real step.
+    Dyna-Q       Q-learning + a learned model of the environment: after every
+                 real step it replays 20 remembered transitions as extra
+                 updates ("planning"), so reward propagates back much faster.
+    GRPO         policy gradient with group-relative advantages (the method
+                 used to post-train reasoning LLMs): a softmax policy samples a
+                 group of 8 walks, scores each against the group mean, and
+                 pushes up the above-average ones. No value function.
+    The exact optimum is computed with dynamic programming as a reference.
 
 Output
-    Animated SVGs (light + dark) that replay the greedy policy at several
-    checkpoints during training, plus the learning curve.
+    Animated SVGs (light + dark) that replay both agents' greedy policies at
+    several checkpoints during training, plus their learning curves.
 
 Pure standard library, so the GitHub Action only needs Python.
 
@@ -26,6 +33,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import math
 import os
 import random
 import re
@@ -137,11 +145,19 @@ class YearWalk:
         return v[self.start[0]] + self.reward(*self.start)
 
 
-# ---------------------------------------------------------------- agent
+# ---------------------------------------------------------------- agents
+
+PLANNING_STEPS = 20  # Dyna-Q: simulated updates from the learned model per real step
+GRPO_GROUP, GRPO_LR = 8, 2.0
+AGENTS = ("q", "grpo", "dyna")  # draw order: Dyna-Q on top
+NAMES = {"q": "Q-learning", "grpo": "GRPO", "dyna": "Dyna-Q"}
 
 
 def rollout(env: YearWalk, q, eps: float, rng: random.Random, learn: bool,
-            alpha: float = 0.5) -> tuple[list[tuple[int, int]], int]:
+            alpha: float = 0.5, model: dict | None = None,
+            planning: int = 0) -> tuple[list[tuple[int, int]], int]:
+    """One episode. With a model and planning > 0 this is Dyna-Q: after every
+    real step it replays `planning` remembered transitions as extra updates."""
     s = env.start
     path, ret = [s], env.reward(*s)
     done = False
@@ -156,42 +172,96 @@ def rollout(env: YearWalk, q, eps: float, rng: random.Random, learn: bool,
         if learn:
             target = rew if done else rew + max(q[s2])
             qs[a] += alpha * (target - qs[a])
+            if model is not None:
+                model[(s, a)] = (s2, rew, done)  # deterministic env: last outcome is exact
+                keys = list(model)
+                for _ in range(planning):
+                    ps, pa = keys[rng.randrange(len(keys))]
+                    ns, nr, nd = model[(ps, pa)]
+                    t = nr if nd else nr + max(q[ns])
+                    q[ps][pa] += alpha * (t - q[ps][pa])
         path.append(s2)
         ret += rew
         s = s2
     return path, ret
 
 
-def train(env: YearWalk, episodes: int, seed: int):
-    """Q-learning; returns greedy-policy checkpoints and the greedy learning curve."""
+def train(env: YearWalk, episodes: int, seed: int, planning: int = 0):
+    """Q-learning (planning=0) or Dyna-Q. Returns greedy-policy checkpoints and
+    the greedy learning curve. Both agents get the same real-episode budget."""
     rng = random.Random(seed)
     q = {(r, c): [0.0] * len(ACTIONS) for r in range(ROWS) for c in range(env.cols)}
-    checkpoints = sorted({0, episodes // 16, episodes // 5, episodes // 2, episodes})
+    model = {} if planning else None
     snaps, curve = [], []
-    every = max(1, episodes // 100)
     for ep in range(0, episodes + 1):  # ep 0 = untrained policy
         eps = max(0.05, 1.0 - ep / (0.7 * episodes))
         if ep > 0:
-            rollout(env, q, eps, rng, learn=True)
-        if ep in checkpoints or ep % every == 0:
-            path, g = rollout(env, q, 0.0, random.Random(seed), learn=False)
+            rollout(env, q, eps, rng, learn=True, model=model, planning=planning)
+        if ep in checkpoints(episodes) or ep % max(1, episodes // 200) == 0:
+            path, g = rollout(env, q, 0.0, random.Random(seed + planning), learn=False)
             curve.append((ep, g))
-            if ep in checkpoints:
-                snaps.append({"episode": ep, "eps": eps, "path": path, "return": g})
+            if ep in checkpoints(episodes):
+                snaps.append({"episode": ep, "path": path, "return": g})
     return snaps, curve
+
+
+def train_grpo(env: YearWalk, episodes: int, seed: int,
+               group: int = GRPO_GROUP, lr: float = GRPO_LR):
+    """GRPO on a tabular softmax policy; one update per group of episodes, so
+    the real-episode budget matches the other agents."""
+    rng = random.Random(seed)
+    logits = {(r, c): [0.0] * len(ACTIONS) for r in range(ROWS) for c in range(env.cols)}
+    snaps, curve, batch = [], [], []
+    for ep in range(0, episodes + 1):
+        if ep > 0:
+            s, ret, steps, done = env.start, env.reward(*env.start), [], False
+            while not done:
+                z = logits[s]
+                m = max(z)
+                w = [math.exp(x - m) for x in z]
+                tot = sum(w)
+                p = [x / tot for x in w]
+                a = rng.choices(range(len(ACTIONS)), p)[0]
+                steps.append((s, a, p))
+                s, rew, done = env.step(s, a)
+                ret += rew
+            batch.append((ret, steps))
+            if len(batch) == group:
+                rets = [b[0] for b in batch]
+                mu = sum(rets) / group
+                sd = (sum((x - mu) ** 2 for x in rets) / group) ** 0.5 or 1.0
+                for ret_i, steps_i in batch:
+                    adv = (ret_i - mu) / sd
+                    for st, a, p in steps_i:
+                        for b in range(len(ACTIONS)):
+                            logits[st][b] += lr * adv / group * ((b == a) - p[b])
+                batch = []
+        if ep in checkpoints(episodes) or ep % max(1, episodes // 200) == 0:
+            path, g = rollout(env, logits, 0.0, random.Random(seed + 1), learn=False)
+            curve.append((ep, g))
+            if ep in checkpoints(episodes):
+                snaps.append({"episode": ep, "path": path, "return": g})
+    return snaps, curve
+
+
+def checkpoints(episodes: int) -> list[int]:
+    return sorted({0, episodes // 32, episodes // 10, episodes // 4, episodes})
 
 
 # ---------------------------------------------------------------- render
 
 # Colors validated with the dataviz palette checker: the blue ramps are ordinal
 # (light end clears 2:1 on the surface), and the orange agent path separates
-# from every blue step under all CVD simulations.
+# from every blue step under all CVD simulations. The baseline agent is a
+# neutral gray; GRPO's aqua passes all-pairs CVD checks against blue and orange.
 THEMES = {
     "light": {
         "surface": "#ffffff",
         "empty": "#eef1f4",
         "cells": ["#84b9f3", "#519ced", "#2370cd", "#0f4a96"],
-        "agent": "#e8590c",
+        "dyna": "#e8590c",
+        "grpo": "#0f9d76",
+        "q": "#59636e",
         "ink": "#1f2328",
         "ink2": "#656d76",
         "hair": "#d8dee4",
@@ -200,7 +270,9 @@ THEMES = {
         "surface": "#0d1117",
         "empty": "#1b2129",
         "cells": ["#1757ac", "#2370cd", "#519ced", "#9dc8f7"],
-        "agent": "#e76624",
+        "dyna": "#e76624",
+        "grpo": "#00a888",
+        "q": "#9198a1",
         "ink": "#e6edf3",
         "ink2": "#8d96a0",
         "hair": "#30363d",
@@ -213,6 +285,7 @@ CELL, GAP = 12, 2.5
 STEP = CELL + GAP
 MX = 8                       # side margin
 GRID_TOP = 88
+SCORE_END = {"dyna": 100, "grpo": 90, "q": 124}  # right edge of each live score
 SLOTS = (2.4, 2.4, 2.4, 2.4, 5.0)  # seconds per checkpoint; the last one lingers
 
 
@@ -230,7 +303,11 @@ def _month_labels(week_dates: list[str]) -> list[tuple[int, str]]:
             if i + 1 >= len(labels) or labels[i + 1][0] - lab[0] >= 3]
 
 
-def render(grid: Grid, week_dates: list[str], snaps, curve, optimal: int,
+def _pts(points) -> str:
+    return " ".join(f"{x:.1f},{y:.1f}" for x, y in points)
+
+
+def render(grid: Grid, week_dates: list[str], snaps: dict, curves: dict, optimal: int,
            theme: str, stamp: str) -> str:
     t = THEMES[theme]
     cols = len(grid[0])
@@ -240,12 +317,13 @@ def render(grid: Grid, week_dates: list[str], snaps, curve, optimal: int,
     right = MX + gw
 
     stage_y = GRID_TOP + gh + 30
-    curve_top = stage_y + 40
-    curve_h = 52
+    curve_top = stage_y + 44
+    curve_h = 56
     axis_y = curve_top + curve_h + 18
     height = axis_y + 30
 
-    slots = SLOTS[-len(snaps):] if len(snaps) <= len(SLOTS) else (2.4,) * len(snaps)
+    n = len(snaps["dyna"])
+    slots = SLOTS[-n:] if n <= len(SLOTS) else (2.4,) * n
     total = sum(slots)
     windows, acc = [], 0.0
     for s in slots:
@@ -255,15 +333,14 @@ def render(grid: Grid, week_dates: list[str], snaps, curve, optimal: int,
     def center(r, c):
         return MX + c * STEP + CELL / 2, GRID_TOP + r * STEP + CELL / 2
 
-    # learning-curve geometry
-    last_ep = curve[-1][0]
-    lo = min(g for _, g in curve)
-    lo = max(0, lo - 2)
-    hi = max(optimal, max(g for _, g in curve))
-    span = max(1, hi - lo)
+    # learning curves on a sqrt episode axis, so the fast early phase is visible
+    last_ep = curves["dyna"][-1][0]
+    allg = [g for k in AGENTS for _, g in curves[k]]
+    lo = max(0, min(allg) - 2)
+    span = max(1, max(optimal, max(allg)) - lo)
 
     def cxy(ep, g):
-        return (MX + ep / max(1, last_ep) * gw,
+        return (MX + (ep / max(1, last_ep)) ** 0.5 * gw,
                 curve_top + curve_h - (g - lo) / span * curve_h)
 
     css = [
@@ -274,12 +351,18 @@ def render(grid: Grid, week_dates: list[str], snaps, curve, optimal: int,
     ]
     body = []
 
-    # header
+    # header: title + subtitle left, live scores right
     body.append(f'<text x="{MX}" y="25" class="ink b" font-size="19">'
                 f'Learning to walk my year of commits</text>')
-    body.append(f'<text x="{MX}" y="49">Q-learning agent · one step = one week '
-                f'(up / stay / down a day) · reward = activity</text>')
-    body.append(f'<text x="{right}" y="49" text-anchor="end">return / best possible</text>')
+    body.append(f'<text x="{MX}" y="49">Three learners, same {last_ep} episodes '
+                f'· one step = one week · reward = activity</text>')
+    body.append(f'<text x="{right}" y="49" text-anchor="end">return · best possible {optimal}</text>')
+    score_x = {"dyna": right - 384, "grpo": right - 252, "q": right - 124}
+    for k in AGENTS:
+        x = score_x[k]
+        body.append(f'<line x1="{x}" y1="21" x2="{x + 14}" y2="21" stroke="{t[k]}" '
+                    f'stroke-width="3" stroke-linecap="round"/>')
+        body.append(f'<text x="{x + 21}" y="26" class="ink">{NAMES[k]}</text>')
 
     # month labels
     for c, m in _month_labels(week_dates):
@@ -307,7 +390,7 @@ def render(grid: Grid, week_dates: list[str], snaps, curve, optimal: int,
     body.append(f'<text x="{MX}" y="{stage_y}">after</text>')
     stage_x = []
     x = MX + 44
-    for snap in snaps:
+    for snap in snaps["dyna"]:
         label = f'{snap["episode"]}'
         stage_x.append((x, label))
         x += 13 + 8.6 * len(label)
@@ -315,74 +398,95 @@ def render(grid: Grid, week_dates: list[str], snaps, curve, optimal: int,
     for sx, label in stage_x:
         body.append(f'<text x="{sx:.1f}" y="{stage_y}" class="num">{label}</text>')
 
-    # learning curve: reference line, faint full curve, axis labels
-    oy = cxy(1, optimal)[1]
-    body.append(f'<text x="{MX}" y="{curve_top - 12}">greedy return during training</text>')
+    # learning curves: baseline, best-possible reference, faint full curves, ticks
+    oy = cxy(0, optimal)[1]
+    body.append(f'<text x="{MX}" y="{curve_top - 14}">greedy return during training '
+                f'(episodes on a √ scale)</text>')
     body.append(f'<line x1="{MX}" y1="{curve_top + curve_h}" x2="{right}" y2="{curve_top + curve_h}" '
                 f'stroke="{t["hair"]}" stroke-width="1"/>')
     body.append(f'<line x1="{MX}" y1="{oy:.1f}" x2="{right}" y2="{oy:.1f}" stroke="{t["ink2"]}" '
                 f'stroke-width="1.5" stroke-dasharray="6 4"/>')
     body.append(f'<text x="{right}" y="{oy - 7:.1f}" text-anchor="end" font-size="13">'
                 f'best possible {optimal}</text>')
-    full = " ".join(f"{x:.1f},{y:.1f}" for x, y in (cxy(ep, g) for ep, g in curve))
-    body.append(f'<polyline points="{full}" fill="none" stroke="{t["hair"]}" stroke-width="2" '
-                f'stroke-linejoin="round"/>')
-    body.append(f'<text x="{MX}" y="{axis_y}" font-size="13">episode 0</text>')
-    body.append(f'<text x="{right}" y="{axis_y}" text-anchor="end" font-size="13">{last_ep}</text>')
-    body.append(f'<text x="{MX}" y="{height - 4}" font-size="13">retrained daily on my latest '
-                f'activity · {stamp}</text>')
+    for k in AGENTS:
+        body.append(f'<polyline points="{_pts(cxy(*p) for p in curves[k])}" fill="none" '
+                    f'stroke="{t["hair"]}" stroke-width="2" stroke-linejoin="round"/>')
+    for tick in (0, 25, 100, 200, 400, 800):
+        if tick > last_ep:
+            continue
+        tx = cxy(tick, lo)[0]
+        anchor = "start" if tick == 0 else "end" if tick == last_ep else "middle"
+        body.append(f'<text x="{tx:.1f}" y="{axis_y}" text-anchor="{anchor}" font-size="13" '
+                    f'class="num">{tick}</text>')
+    body.append(f'<text x="{MX}" y="{height - 4}" font-size="13">retrained daily · {stamp}</text>')
+    hits = []
+    for k in ("dyna", "grpo", "q"):
+        first = next((ep for ep, g in curves[k] if g == optimal), None)
+        hits.append(f"{NAMES[k]} ep {first}" if first is not None else f"{NAMES[k]} not within {last_ep}")
+    body.append(f'<text x="{right}" y="{height - 4}" text-anchor="end" font-size="13">'
+                f'best path first found: {" · ".join(hits)}</text>')
 
     # animated checkpoints
-    for i, snap in enumerate(snaps):
+    for i in range(n):
         a, b, d = windows[i]
         e = 0.01
-        pts = [center(r, c) for r, c in snap["path"]]
-        length = sum(((x2 - x1) ** 2 + (y2 - y1) ** 2) ** 0.5
-                     for (x1, y1), (x2, y2) in zip(pts, pts[1:]))
-        dpath = f"M{pts[0][0]:.1f} {pts[0][1]:.1f}" + "".join(f" L{x:.1f} {y:.1f}" for x, y in pts[1:])
         css.append(
             f"@keyframes v{i}{{0%,{a:.2f}%{{opacity:0}}{a + e:.2f}%,{b - e:.2f}%{{opacity:1}}"
             f"{b:.2f}%,100%{{opacity:0}}}}"
-            f"@keyframes d{i}{{0%,{a:.2f}%{{stroke-dashoffset:{length:.1f}}}"
-            f"{a + d:.2f}%,100%{{stroke-dashoffset:0}}}}"
-            f"@keyframes m{i}{{0%,{a:.2f}%{{offset-distance:0%}}{a + d:.2f}%,100%{{offset-distance:100%}}}}"
             f".v{i}{{opacity:0;animation:v{i} {total}s linear infinite}}"
-            f".d{i}{{stroke-dasharray:{length:.1f};animation:d{i} {total}s linear infinite}}"
-            f".m{i}{{offset-path:path('{dpath}');animation:m{i} {total}s linear infinite}}"
         )
-        poly = " ".join(f"{x:.1f},{y:.1f}" for x, y in pts)
-        part = [p for p in curve if p[0] <= snap["episode"]]
-        px, py = cxy(*part[-1])
-        partial = " ".join(f"{x:.1f},{y:.1f}" for x, y in (cxy(ep, g) for ep, g in part))
+        group = [f'<g class="v{i}">']
+        for k in AGENTS:
+            snap = snaps[k][i]
+            pts = [center(r, c) for r, c in snap["path"]]
+            length = sum(((x2 - x1) ** 2 + (y2 - y1) ** 2) ** 0.5
+                         for (x1, y1), (x2, y2) in zip(pts, pts[1:]))
+            dpath = f"M{pts[0][0]:.1f} {pts[0][1]:.1f}" + "".join(
+                f" L{x:.1f} {y:.1f}" for x, y in pts[1:])
+            cid = f"{k}{i}"
+            css.append(
+                f"@keyframes d{cid}{{0%,{a:.2f}%{{stroke-dashoffset:{length:.1f}}}"
+                f"{a + d:.2f}%,100%{{stroke-dashoffset:0}}}}"
+                f"@keyframes m{cid}{{0%,{a:.2f}%{{offset-distance:0%}}"
+                f"{a + d:.2f}%,100%{{offset-distance:100%}}}}"
+                f".d{cid}{{stroke-dasharray:{length:.1f};animation:d{cid} {total}s linear infinite}}"
+                f".m{cid}{{offset-path:path('{dpath}');animation:m{cid} {total}s linear infinite}}"
+            )
+            hero = k == "dyna"
+            sw = 2.5 if hero else 2
+            part = [p for p in curves[k] if p[0] <= snap["episode"]]
+            px, py = cxy(*part[-1])
+            group += [
+                # path with a surface-colored halo so it stays legible over any cell
+                f'<polyline class="d{cid}" points="{_pts(pts)}" fill="none" stroke="{t["surface"]}" '
+                f'stroke-width="{sw + 3.5}" stroke-linejoin="round" stroke-linecap="round"/>',
+                f'<polyline class="d{cid}" points="{_pts(pts)}" fill="none" stroke="{t[k]}" '
+                f'stroke-width="{sw}" stroke-linejoin="round" stroke-linecap="round"/>',
+                f'<circle class="m{cid}" r="{5 if hero else 4}" fill="{t[k]}" '
+                f'stroke="{t["surface"]}" stroke-width="2"/>',
+                # live score in the header
+                f'<text x="{score_x[k] + SCORE_END[k]}" y="27" text-anchor="end" '
+                f'class="ink b num" font-size="24">{snap["return"]}</text>',
+                # learning curve up to this checkpoint
+                f'<polyline points="{_pts(cxy(*p) for p in part)}" fill="none" stroke="{t[k]}" '
+                f'stroke-width="{sw}" stroke-linejoin="round" stroke-linecap="round"/>',
+                f'<circle cx="{px:.1f}" cy="{py:.1f}" r="4.5" fill="{t[k]}" '
+                f'stroke="{t["surface"]}" stroke-width="2"/>',
+            ]
         sx, label = stage_x[i]
-        body.append(
-            f'<g class="v{i}">'
-            # path with a surface-colored halo so it stays legible over any cell
-            f'<polyline class="d{i}" points="{poly}" fill="none" stroke="{t["surface"]}" '
-            f'stroke-width="6" stroke-linejoin="round" stroke-linecap="round"/>'
-            f'<polyline class="d{i}" points="{poly}" fill="none" stroke="{t["agent"]}" '
-            f'stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>'
-            f'<circle class="m{i}" r="5" fill="{t["agent"]}" stroke="{t["surface"]}" stroke-width="2"/>'
-            # header figure
-            f'<text x="{right}" y="28" text-anchor="end" class="num">'
-            f'<tspan class="ink b" font-size="26">{snap["return"]}</tspan>'
-            f'<tspan font-size="16"> / {optimal}</tspan></text>'
-            # active checkpoint
+        group += [
             f'<rect x="{sx - 5:.1f}" y="{stage_y - 15.5}" width="{8.6 * len(label) + 10:.1f}" '
-            f'height="20" rx="10" fill="{t["surface"]}" stroke="{t["agent"]}" stroke-width="1.5"/>'
-            f'<text x="{sx:.1f}" y="{stage_y}" class="ink b num">{label}</text>'
-            # learning curve up to this checkpoint
-            f'<polyline points="{partial}" fill="none" stroke="{t["agent"]}" stroke-width="2" '
-            f'stroke-linejoin="round" stroke-linecap="round"/>'
-            f'<circle cx="{px:.1f}" cy="{py:.1f}" r="4.5" fill="{t["agent"]}" '
-            f'stroke="{t["surface"]}" stroke-width="2"/>'
-            "</g>"
-        )
+            f'height="20" rx="10" fill="{t["surface"]}" stroke="{t["dyna"]}" stroke-width="1.5"/>',
+            f'<text x="{sx:.1f}" y="{stage_y}" class="ink b num">{label}</text>',
+            "</g>",
+        ]
+        body.append("".join(group))
 
     return "\n".join([
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width:.0f}" height="{height:.0f}" '
         f'viewBox="0 0 {width:.0f} {height:.0f}" role="img">',
-        "<title>A Q-learning agent learning to walk through a year of GitHub activity</title>",
+        "<title>Dyna-Q, GRPO and Q-learning agents learning to walk through a year of GitHub "
+        "activity</title>",
         "<style>" + "".join(css) + "</style>",
         *body,
         "</svg>",
@@ -414,15 +518,20 @@ def main() -> None:
 
     env = YearWalk(grid)
     optimal = env.optimal_return()
-    snaps, curve = train(env, args.episodes, seed)
+    snaps, curves = {}, {}
+    for k, planning in (("q", 0), ("dyna", PLANNING_STEPS)):
+        snaps[k], curves[k] = train(env, args.episodes, seed, planning)
+    snaps["grpo"], curves["grpo"] = train_grpo(env, args.episodes, seed)
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     for theme in THEMES:
-        svg = render(grid, weeks, snaps, curve, optimal, theme, today.isoformat())
+        svg = render(grid, weeks, snaps, curves, optimal, theme, today.isoformat())
         (out / f"rl-walk-{theme}.svg").write_text(svg, encoding="utf-8")
-    summary = ", ".join(f'ep {s["episode"]}: {s["return"]}' for s in snaps)
-    print(f"optimal {optimal} | {summary}")
+    for k in AGENTS:
+        first = next((ep for ep, g in curves[k] if g == optimal), None)
+        summary = ", ".join(f'ep {s["episode"]}: {s["return"]}' for s in snaps[k])
+        print(f"{NAMES[k]:>10} | optimal {optimal} | first hit ep {first} | {summary}")
 
 
 if __name__ == "__main__":
